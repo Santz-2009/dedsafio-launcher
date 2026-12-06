@@ -2,7 +2,6 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { open } from "@tauri-apps/plugin-shell";
 import {
   Play,
   Settings,
@@ -142,36 +141,11 @@ export default function App() {
   }
 
   async function handleMicrosoftLogin() {
-    if (!SERVER_CONFIG.microsoftClientId) {
-      setAuthError(
-        "Falta configurar microsoftClientId en src/config/server.ts (ver README.md)."
-      );
-      return;
-    }
     setAuthError("");
     setAuthBusy(true);
     try {
-      const dc = await invoke<{
-        device_code: string;
-        user_code: string;
-        verification_uri: string;
-        interval: number;
-      }>("start_microsoft_device_auth", {
-        clientId: SERVER_CONFIG.microsoftClientId
-      });
-      setDeviceCode({
-        user_code: dc.user_code,
-        verification_uri: dc.verification_uri
-      });
-      await open(dc.verification_uri);
-
-      const acc = await invoke<Account>("poll_microsoft_auth", {
-        clientId: SERVER_CONFIG.microsoftClientId,
-        deviceCode: dc.device_code,
-        intervalSecs: dc.interval
-      });
+      const acc = await invoke<Account>("login_microsoft_webview");
       setAccount(acc);
-      setDeviceCode(null);
       setAuthModal(false);
     } catch (err) {
       setAuthError(String(err));
