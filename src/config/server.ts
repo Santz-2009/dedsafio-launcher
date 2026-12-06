@@ -5,7 +5,7 @@ export const SERVER_CONFIG = {
   serverIp: "seriedificil.mcsh.gg",
   serverPort: 25565,
   minecraftVersion: "1.21.1",
-  fabricLoaderVersion: "0.16.9",
+  fabricLoaderVersion: "0.20.1",
 
   // URL del manifiesto de mods en GitHub Releases (usa scripts/generate-manifest.py)
   modsManifestUrl:
