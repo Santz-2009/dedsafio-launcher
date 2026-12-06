@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use tokio::sync::oneshot;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(tag = "mode", rename_all = "lowercase")]
@@ -14,14 +17,6 @@ pub enum Account {
         username: String,
         uuid: String,
     },
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct DeviceCodeResponse {
-    pub device_code: String,
-    pub user_code: String,
-    pub verification_uri: String,
-    pub interval: u64,
 }
 
 #[tauri::command]
@@ -41,69 +36,97 @@ pub fn create_offline_account(username: String) -> Account {
 }
 
 #[tauri::command]
-pub async fn start_microsoft_device_auth(client_id: String) -> Result<DeviceCodeResponse, String> {
+pub async fn login_microsoft_webview(app: AppHandle) -> Result<Account, String> {
+    if let Some(old) = app.get_webview_window("ms-login") {
+        let _ = old.close();
+    }
+
+    let auth_url: tauri::Url = "https://login.live.com/oauth20_authorize.srf?client_id=00000000402b5328&response_type=code&redirect_uri=https://login.live.com/oauth20_desktop.srf&scope=service::user.auth.xboxlive.com::MBI_SSL"
+        .parse()
+        .map_err(|e| format!("URL inválida: {}", e))?;
+
+    let (tx, rx) = oneshot::channel::<Result<String, String>>();
+    let tx_nav = Arc::new(Mutex::new(Some(tx)));
+    let tx_close = Arc::clone(&tx_nav);
+    let app_nav = app.clone();
+
+    let win = WebviewWindowBuilder::new(&app, "ms-login", WebviewUrl::External(auth_url))
+        .title("Iniciar sesión con Microsoft")
+        .inner_size(500.0, 680.0)
+        .resizable(true)
+        .on_navigation(move |url| {
+            let s = url.as_str();
+            if s.starts_with("https://login.live.com/oauth20_desktop.srf") {
+                let mut code_found = None;
+                let mut err_found = None;
+                for (k, v) in url.query_pairs() {
+                    if k == "code" {
+                        code_found = Some(v.to_string());
+                    } else if k == "error_description" || k == "error" {
+                        err_found = Some(v.to_string());
+                    }
+                }
+                if let Some(sender) = tx_nav.lock().unwrap().take() {
+                    if let Some(code) = code_found {
+                        let _ = sender.send(Ok(code));
+                    } else {
+                        let _ = sender.send(Err(err_found.unwrap_or_else(|| "Inicio de sesión cancelado.".into())));
+                    }
+                }
+                if let Some(w) = app_nav.get_webview_window("ms-login") {
+                    let _ = w.close();
+                }
+                return false;
+            }
+            true
+        })
+        .build()
+        .map_err(|e| format!("No se pudo abrir la ventana de Microsoft: {}", e))?;
+
+    win.on_window_event(move |event| {
+        if let tauri::WindowEvent::Destroyed = event {
+            if let Some(sender) = tx_close.lock().unwrap().take() {
+                let _ = sender.send(Err("Ventana cerrada antes de completar el inicio de sesión.".into()));
+            }
+        }
+    });
+
+    let code = tokio::time::timeout(Duration::from_secs(180), rx)
+        .await
+        .map_err(|_| "Tiempo de espera agotado.".to_string())?
+        .map_err(|_| "Inicio de sesión cancelado.".to_string())??;
+
     let client = reqwest::Client::new();
-    let res = client
-        .post("https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode")
+
+    // 1. Exchange code for Live access_token
+    let token_res: serde_json::Value = client
+        .post("https://login.live.com/oauth20_token.srf")
         .form(&[
-            ("client_id", client_id.as_str()),
-            ("scope", "XboxLive.signin offline_access"),
+            ("client_id", "00000000402b5328"),
+            ("code", code.as_str()),
+            ("grant_type", "authorization_code"),
+            ("redirect_uri", "https://login.live.com/oauth20_desktop.srf"),
+            ("scope", "service::user.auth.xboxlive.com::MBI_SSL"),
         ])
         .send()
         .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
         .map_err(|e| e.to_string())?;
 
-    if !res.status().is_success() {
-        return Err(format!("Error Microsoft DeviceCode: {}", res.text().await.unwrap_or_default()));
-    }
-    res.json::<DeviceCodeResponse>().await.map_err(|e| e.to_string())
-}
+    let ms_access_token = token_res["access_token"]
+        .as_str()
+        .ok_or_else(|| format!("Error obteniendo token de Microsoft: {}", token_res))?;
 
-#[tauri::command]
-pub async fn poll_microsoft_auth(
-    client_id: String,
-    device_code: String,
-    interval_secs: u64,
-) -> Result<Account, String> {
-    let client = reqwest::Client::new();
-    let mut ms_access_token = String::new();
-
-    for _ in 0..60 {
-        tokio::time::sleep(Duration::from_secs(interval_secs.max(3))).await;
-        let res = client
-            .post("https://login.microsoftonline.com/consumers/oauth2/v2.0/token")
-            .form(&[
-                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-                ("client_id", client_id.as_str()),
-                ("device_code", device_code.as_str()),
-            ])
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-
-        let val: serde_json::Value = res.json().await.map_err(|e| e.to_string())?;
-        if let Some(tok) = val.get("access_token").and_then(|v| v.as_str()) {
-            ms_access_token = tok.to_string();
-            break;
-        }
-        let err = val.get("error").and_then(|v| v.as_str()).unwrap_or("");
-        if err != "authorization_pending" && err != "slow_down" {
-            return Err(format!("Auth cancelada o expirada: {}", err));
-        }
-    }
-
-    if ms_access_token.is_empty() {
-        return Err("Tiempo de espera agotado para iniciar sesión con Microsoft.".into());
-    }
-
-    // 1. Xbox Live
+    // 2. Xbox Live
     let xbl_res: serde_json::Value = client
         .post("https://user.auth.xboxlive.com/user/authenticate")
         .json(&serde_json::json!({
             "Properties": {
                 "AuthMethod": "RPS",
                 "SiteName": "user.auth.xboxlive.com",
-                "RpsTicket": format!("d={}", ms_access_token)
+                "RpsTicket": ms_access_token
             },
             "RelyingParty": "http://auth.xboxlive.com",
             "TokenType": "JWT"
@@ -120,7 +143,7 @@ pub async fn poll_microsoft_auth(
         .as_str()
         .ok_or("No UHS")?;
 
-    // 2. XSTS
+    // 3. XSTS
     let xsts_res: serde_json::Value = client
         .post("https://xsts.auth.xboxlive.com/xsts/authorize")
         .json(&serde_json::json!({
@@ -140,7 +163,7 @@ pub async fn poll_microsoft_auth(
 
     let xsts_token = xsts_res["Token"].as_str().ok_or("No XSTS token")?;
 
-    // 3. Minecraft Services Login
+    // 4. Minecraft Services Login
     let mc_auth: serde_json::Value = client
         .post("https://api.minecraftservices.com/authentication/login_with_xbox")
         .json(&serde_json::json!({
@@ -155,7 +178,7 @@ pub async fn poll_microsoft_auth(
 
     let mc_token = mc_auth["access_token"].as_str().ok_or("No MC access token")?;
 
-    // 4. Minecraft Profile
+    // 5. Minecraft Profile
     let profile: serde_json::Value = client
         .get("https://api.minecraftservices.com/minecraft/profile")
         .bearer_auth(mc_token)

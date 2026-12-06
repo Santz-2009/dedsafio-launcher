@@ -9,8 +9,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             auth::create_offline_account,
-            auth::start_microsoft_device_auth,
-            auth::poll_microsoft_auth,
+            auth::login_microsoft_webview,
             server_ping::get_server_status,
             launcher::install_and_launch,
             launcher::open_game_folder
