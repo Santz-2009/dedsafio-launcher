@@ -12,6 +12,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Organize folders if uploaded flat
+        shell: pwsh
+        run: |
+          if (Test-Path "App.tsx") {
+            New-Item -ItemType Directory -Force -Path "src/config","src/assets","src-tauri/src","src-tauri/capabilities","src-tauri/icons","scripts" | Out-Null
+            Move-Item -Force "index.css","main.tsx","App.tsx","vite-env.d.ts" "src/"
+            Move-Item -Force "server.ts" "src/config/"
+            Move-Item -Force "logo.png" "src/assets/"
+            Move-Item -Force "Cargo.toml","build.rs","tauri.conf.json" "src-tauri/"
+            Move-Item -Force "default.json" "src-tauri/capabilities/"
+            Move-Item -Force "main.rs","auth.rs","server_ping.rs","launcher.rs","lib.rs" "src-tauri/src/"
+            Move-Item -Force "icon.ico" "src-tauri/icons/"
+            Move-Item -Force "generate-manifest.py" "scripts/"
+            if (Test-Path "build.yml") { Remove-Item -Force "build.yml" }
+          }
+
       - uses: actions/setup-node@v4
         with:
           node-version: 20
